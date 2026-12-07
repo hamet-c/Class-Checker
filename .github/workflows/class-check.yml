@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5 # caps a hung run; 12/day x 5 min stays under 2,000 min/month
     steps:
       - uses: actions/checkout@v4
 

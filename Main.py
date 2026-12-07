@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import random
 import sys
@@ -32,7 +33,7 @@ COLLEGE = "City College"
 COLLEGE_CODE = "CTY01"
 
 # Term to search. Use exact text from the dropdown.
-TERM = "2026 Fall Term"
+TERM = "2027 Spring Term"
 
 # Subject to select from the dropdown on page 2.
 # Use the exact text shown (e.g. "Computer Science", "Mathematics", "Physics").
@@ -41,17 +42,16 @@ SUBJECT = "Computer Science"
 # Course Career filter. Options: "Undergraduate", "Graduate", "Doctoral", or "" to skip.
 COURSE_CAREER = "Undergraduate"
 
-# Course number to look for in results (matched against the course header).
-# Example: "30400" will match "CSC 30400 - Software Engineering"
-COURSE_NUMBER = "30400"
-
-# Only alert for these specific class numbers (the "Class" column in results).
-# Leave empty [] to alert when ANY section of the course is open.
-# Current CSC 30400 sections:
-#   56053 = 3GH-LEC We 5:00-7:30PM   (excluded -- already enrolled in this one)
-#   19247 = D-LEC   MoWe 12:30-1:45PM (Gunby-Mann)
-#   19240 = D2-LEC  MoWe 12:30-1:45PM (Ozdemir)
-WATCH_CLASS_NUMBERS = ["19247", "19240"]
+# Courses to watch: {course number: [class numbers]}.
+# The course number is matched against the course header, e.g. "38000" matches
+# "CSC 38000 - Computer Security". All courses must be in SUBJECT above.
+# Class numbers are the "Class" column in results; only those sections alert.
+# Use an empty list [] to alert when ANY section of that course is open.
+# Leave the whole dict empty {} to just list the available courses in the log.
+WATCH_COURSES = {
+    "38000": ["47454"],  # Computer Security, S-LEC TuTh 3:30-4:45PM (Skeith)
+    "47200": ["30024"],  # Computer Graphics, R-LEC TuTh 3:30-4:45PM (Wolberg)
+}
 
 # How often to check (seconds). Default: 180 = 3 minutes.
 CHECK_INTERVAL_SECONDS = 180
@@ -187,13 +187,53 @@ def navigate_and_search(driver):
     log.info("Results loaded.")
 
 
+def read_sections(driver, div_idx):
+    """Read every section row from the results table of one course."""
+    # Use textContent since the div is collapsed (hidden).
+    # IMPORTANT: The CUNY site has a bug where the img alt text can be wrong
+    # (e.g. alt="Open" but src="status_closed.gif"). We use the image filename
+    # as the source of truth for status.
+    rows = driver.find_elements(
+        By.CSS_SELECTOR, f"#contentDivImg{div_idx} table.classinfo tbody tr"
+    )
+    sections = []
+    for row in rows:
+        cells = row.find_elements(By.TAG_NAME, "td")
+        if len(cells) < 8:
+            continue
+        status = "Unknown"
+        status_img = cells[7].find_elements(By.TAG_NAME, "img")
+        if status_img:
+            src = (status_img[0].get_attribute("src") or "").lower()
+            if "open" in src:
+                status = "Open"
+            elif "closed" in src:
+                status = "Closed"
+            elif "wait" in src:
+                status = "Wait List"
+            else:
+                status = status_img[0].get_attribute("alt") or "Unknown"
+        sections.append(
+            {
+                "class_num": (cells[0].get_attribute("textContent") or "").strip(),
+                "section": (cells[1].get_attribute("textContent") or "").strip(),
+                "days_times": (cells[2].get_attribute("textContent") or "").strip(),
+                "instructor": (cells[4].get_attribute("textContent") or "").strip(),
+                "status": status,
+            }
+        )
+    return sections
+
+
 def parse_results(driver):
-    result = {
-        "found": False,
-        "seats_available": False,
-        "watch_misconfigured": False,
-        "details": "",
-    }
+    """Check every watched course on the results page.
+
+    Returns a dict of string lists:
+      open     - watched sections with a seat available
+      closed   - watched sections without one
+      problems - watched courses/classes that could not be found
+    """
+    result = {"open": [], "closed": [], "problems": []}
 
     # Save screenshot for debugging
     try:
@@ -205,150 +245,57 @@ def parse_results(driver):
     #   <span>...<a id="imageDivLink{N}">...</a> CSC 30400 - Course Name</span>
     #   <div id="contentDivImg{N}"> (collapsed, contains the table)
     #     <table class="classinfo">
-    #       <tr><td>...<img alt="Open|Closed|Wait List">...</td></tr>
-    #
-    # Strategy: search the page source for our course number in the headers,
-    # find the matching contentDiv index, then inspect that table's status images.
+    #       <tr><td>...<img src="...status_open.gif">...</td></tr>
+    courses = []  # (title, div index)
+    for link in driver.find_elements(By.CSS_SELECTOR, 'a[id^="imageDivLink"]'):
+        header = link.find_element(By.XPATH, "./..").get_attribute("textContent") or ""
+        title = " ".join(header.split())  # also normalizes &nbsp;
+        courses.append((title, link.get_attribute("id").replace("imageDivLink", "")))
 
-    page_source = driver.page_source
+    if not WATCH_COURSES:
+        result["problems"].append("No courses configured — check log for available courses")
 
-    if not COURSE_NUMBER:
-        # Dump all course headers for inspection
-        log.info("No COURSE_NUMBER set. Listing all courses found:")
-        links = driver.find_elements(By.CSS_SELECTOR, 'a[id^="imageDivLink"]')
-        for link in links:
-            span = link.find_element(By.XPATH, "./..")
-            log.info(f"  {span.get_attribute('textContent').strip()}")
-        result["details"] = "No course number configured — check log for available courses"
-        return result
+    for course_number, class_numbers in WATCH_COURSES.items():
+        header_pattern = re.compile(rf"\b{re.escape(course_number)} -")
+        match = next((c for c in courses if header_pattern.search(c[0])), None)
+        if match is None:
+            result["problems"].append(f"Course {course_number} not found in results")
+            continue
 
-    # Find which contentDiv index has our course
-    target_div_idx = None
-    import re
-    # Match patterns like: CSC&nbsp;30400 or CSC 30400
-    for match in re.finditer(r'contentDivImg(\d+)', page_source):
-        div_idx = match.group(1)
-        # Look at the 600 chars before this div for the course header
-        start = max(0, match.start() - 600)
-        chunk = page_source[start:match.start()]
-        # Check if our course number appears in the header (with &nbsp; or space)
-        if COURSE_NUMBER in chunk:
-            target_div_idx = div_idx
-            # Extract the course title from the chunk
-            title_match = re.search(
-                r'(?:&nbsp;|[\s])(\w+(?:&nbsp;|\s)' + re.escape(COURSE_NUMBER) + r'(?:&nbsp;|\s)-(?:&nbsp;|\s).+?)</span>',
-                chunk,
-            )
-            if title_match:
-                title = title_match.group(1).replace("&nbsp;", " ").replace("&amp;", "&")
-                log.info(f"Found course: {title}")
-            else:
-                log.info(f"Found course number {COURSE_NUMBER} at contentDivImg{div_idx}")
-            break
+        title, div_idx = match
+        log.info(f"Found course: {title}")
+        sections = read_sections(driver, div_idx)
+        if not sections:
+            result["problems"].append(f"No sections could be read for {title}")
+            continue
 
-    if target_div_idx is None:
-        result["details"] = f"Course {COURSE_NUMBER} not found in results"
-        # List what courses are available
-        log.info("Available courses:")
-        links = driver.find_elements(By.CSS_SELECTOR, 'a[id^="imageDivLink"]')
-        for link in links:
-            try:
-                span = link.find_element(By.XPATH, "./..")
-                log.info(f"  {span.get_attribute('textContent').strip()}")
-            except Exception:
-                pass
-        return result
-
-    result["found"] = True
-
-    # Find the table inside this contentDiv
-    try:
-        content_div = driver.find_element(By.ID, f"contentDivImg{target_div_idx}")
-        table = content_div.find_element(By.CSS_SELECTOR, "table.classinfo")
-    except NoSuchElementException:
-        result["details"] = f"Found course header but no table at contentDivImg{target_div_idx}"
-        return result
-
-    # Get section details from each row (use textContent since div is hidden).
-    # IMPORTANT: The CUNY site has a bug where the img alt text can be wrong
-    # (e.g. alt="Open" but src="status_closed.gif"). We use the image filename
-    # as the source of truth for status.
-    rows = table.find_elements(By.CSS_SELECTOR, "tbody tr")
-    sections = []
-    for row in rows:
-        cells = row.find_elements(By.TAG_NAME, "td")
-        if len(cells) >= 8:
-            class_num = (cells[0].get_attribute("textContent") or "").strip()
-            section = (cells[1].get_attribute("textContent") or "").strip()
-            days_times = (cells[2].get_attribute("textContent") or "").strip()
-            instructor = (cells[4].get_attribute("textContent") or "").strip()
-            status_img = cells[7].find_elements(By.TAG_NAME, "img")
-            if status_img:
-                src = status_img[0].get_attribute("src") or ""
-                if "open" in src.lower():
-                    status = "Open"
-                elif "closed" in src.lower():
-                    status = "Closed"
-                elif "waitlist" in src.lower() or "wait" in src.lower():
-                    status = "Wait List"
-                else:
-                    status = status_img[0].get_attribute("alt") or "Unknown"
-            else:
-                status = "Unknown"
-            sections.append(
-                {
-                    "class_num": class_num,
-                    "section": section,
-                    "days_times": days_times,
-                    "instructor": instructor,
-                    "status": status,
-                }
-            )
-
-    log.info(f"Section statuses: {[s['status'] for s in sections]}")
-    if sections:
-        log.info("Section details:")
         for s in sections:
+            watched = not class_numbers or s["class_num"] in class_numbers
             log.info(
                 f"  Class {s['class_num']} | {s['section']} | {s['days_times']} "
-                f"| {s['instructor']} | {s['status']}"
+                f"| {s['instructor']} | {s['status']}{'' if watched else ' (ignored)'}"
             )
+            if not watched:
+                continue
+            if s["status"] == "Open":
+                result["open"].append(
+                    f"{title}: Class {s['class_num']} "
+                    f"({s['section']}, {s['days_times']}, {s['instructor']})"
+                )
+            else:
+                result["closed"].append(f"{title}: Class {s['class_num']} {s['status']}")
 
-    # Restrict alerts to the watched class numbers, if configured
-    if WATCH_CLASS_NUMBERS:
-        watched = [s for s in sections if s["class_num"] in WATCH_CLASS_NUMBERS]
-        missing = [
-            n for n in WATCH_CLASS_NUMBERS
-            if not any(s["class_num"] == n for s in sections)
-        ]
-        if missing:
-            log.warning(f"Watched class number(s) not in results: {', '.join(missing)}")
-        if not watched:
-            result["watch_misconfigured"] = True
-            result["details"] = (
-                f"None of the watched class numbers {WATCH_CLASS_NUMBERS} appear in "
-                f"the results for course {COURSE_NUMBER} — were sections renumbered?"
-            )
-            return result
-        ignored = [s for s in sections if s["class_num"] not in WATCH_CLASS_NUMBERS]
-    else:
-        watched = sections
-        ignored = []
+        found_numbers = {s["class_num"] for s in sections}
+        for n in class_numbers:
+            if n not in found_numbers:
+                result["problems"].append(
+                    f"Class {n} not found under {title} — was the section renumbered?"
+                )
 
-    open_watched = [s for s in watched if s["status"] == "Open"]
-    if open_watched:
-        result["seats_available"] = True
-        result["details"] = "OPEN: " + "; ".join(
-            f"Class {s['class_num']} ({s['section']}, {s['days_times']}, {s['instructor']})"
-            for s in open_watched
-        )
-    else:
-        result["seats_available"] = False
-        summary = ", ".join(f"{s['class_num']} {s['status']}" for s in watched)
-        result["details"] = f"Watched sections: {summary or 'no status found'}"
-        if ignored:
-            ignored_summary = ", ".join(f"{s['class_num']} {s['status']}" for s in ignored)
-            result["details"] += f" (ignored: {ignored_summary})"
+    if not WATCH_COURSES or any("not found in results" in p for p in result["problems"]):
+        log.info("Available courses:")
+        for title, _ in courses:
+            log.info(f"  {title}")
 
     return result
 
@@ -384,14 +331,24 @@ def write_step_summary(text):
         pass
 
 
-def notify_user(details):
+def watch_summary():
+    """One-line description of what is being watched."""
+    return "; ".join(
+        f"{course} ({', '.join(nums) if nums else 'any section'})"
+        for course, nums in WATCH_COURSES.items()
+    )
+
+
+def notify_user(open_sections):
+    details = "\n".join(open_sections)
     log.info("=" * 60)
-    log.info("SEAT AVAILABLE! " + details)
+    for line in open_sections:
+        log.info("SEAT AVAILABLE! " + line)
     log.info("=" * 60)
     notify_discord(
         ":rotating_light: **CUNY seat available!** :rotating_light:\n"
-        f"**{SUBJECT} {COURSE_NUMBER}** at {COLLEGE} ({TERM})\n"
-        f"{details}\n"
+        f"{COLLEGE}, {TERM}\n"
+        f"**{details}**\n"
         f"Enroll now: https://home.cunyfirst.cuny.edu/\n"
         f"Verify: {SEARCH_URL}"
     )
@@ -412,8 +369,7 @@ def log_config():
     log.info(f"  Term:     {TERM}")
     log.info(f"  Subject:  {SUBJECT}")
     log.info(f"  Career:   {COURSE_CAREER or '(any)'}")
-    log.info(f"  Course:   {COURSE_NUMBER or '(not set — will list courses)'}")
-    log.info(f"  Watching: {', '.join(WATCH_CLASS_NUMBERS) if WATCH_CLASS_NUMBERS else 'any section'}")
+    log.info(f"  Watching: {watch_summary() or '(not set — will list courses)'}")
     log.info(f"  Discord:  {'configured' if DISCORD_WEBHOOK_URL else 'not configured'}")
 
 
@@ -441,11 +397,21 @@ def run_single_check():
                 pass
 
 
+def report_result(result):
+    """Log one check's outcome and alert if any watched section is open."""
+    for line in result["problems"]:
+        log.error(line)
+    for line in result["closed"]:
+        log.info(f"No seat: {line}")
+    if result["open"]:
+        notify_user(result["open"])
+
+
 def main_once():
     """Single check, for scheduled runs (GitHub Actions cron).
 
     Exit 0 when the check completed (seats open or not); exit 1 when the
-    scrape failed or the course was missing, so the workflow run shows red.
+    scrape failed or a watched class was missing, so the workflow run shows red.
     """
     log_config()
 
@@ -458,7 +424,7 @@ def main_once():
     if os.environ.get("TEST_NOTIFY", "").lower() == "true" or "--test-notify" in sys.argv:
         ok = notify_discord(
             ":white_check_mark: Test ping — the class checker can reach Discord.\n"
-            f"Watching **{SUBJECT} {COURSE_NUMBER}** at {COLLEGE} ({TERM})."
+            f"Watching **{SUBJECT} {watch_summary()}** at {COLLEGE} ({TERM})."
         )
         if not ok:
             log.error("Test notification failed. Is the DISCORD_WEBHOOK_URL secret set?")
@@ -470,21 +436,16 @@ def main_once():
     if result is None:
         write_step_summary(":warning: Check failed — page did not load or scrape errored.")
         sys.exit(1)
-    if not result["found"]:
-        log.error(f"Course not found: {result['details']}")
-        write_step_summary(f":warning: {result['details']} — term/course config may be stale.")
-        sys.exit(1)
-    if result["watch_misconfigured"]:
-        log.error(result["details"])
-        write_step_summary(f":warning: {result['details']}")
-        sys.exit(1)
 
-    if result["seats_available"]:
-        notify_user(result["details"])
-        write_step_summary(f":rotating_light: **OPEN** — {result['details']}")
-    else:
-        log.info(f"No seats: {result['details']}")
-        write_step_summary(f"Closed — {result['details']}")
+    report_result(result)
+    for line in result["open"]:
+        write_step_summary(f":rotating_light: **OPEN** — {line}")
+    for line in result["closed"]:
+        write_step_summary(f"No seat — {line}")
+    for line in result["problems"]:
+        write_step_summary(f":warning: {line}")
+    if result["problems"]:
+        sys.exit(1)
 
 
 def main():
@@ -505,14 +466,8 @@ def main():
 
             if result is None:
                 log.info("Check failed, will retry next cycle.")
-            elif not result["found"]:
-                log.info(f"Course not found: {result['details']}")
-            elif result["watch_misconfigured"]:
-                log.warning(result["details"])
-            elif result["seats_available"]:
-                notify_user(result["details"])
             else:
-                log.info(f"No seats: {result['details']}")
+                report_result(result)
 
             jitter = random.uniform(-JITTER_SECONDS, JITTER_SECONDS)
             delay = max(60, CHECK_INTERVAL_SECONDS + jitter)
