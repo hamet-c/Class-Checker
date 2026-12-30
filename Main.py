@@ -51,6 +51,7 @@ COURSE_CAREER = "Undergraduate"
 WATCH_COURSES = {
     "38000": ["47454"],  # Computer Security, S-LEC TuTh 3:30-4:45PM (Skeith)
     "47200": ["30024"],  # Computer Graphics, R-LEC TuTh 3:30-4:45PM (Wolberg)
+    "33200": ["28246"],  # Operating Systems, DD2-LEC MoWe 12:30-1:45PM + Fr 11:00AM-12:40PM (Kumar/Goala)
 }
 
 # How often to check (seconds). Default: 180 = 3 minutes.
